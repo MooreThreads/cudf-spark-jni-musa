@@ -15,6 +15,7 @@
  */
 
 #include "map_utils.hpp"
+#include "map_utils_kernels.cuh"
 #include "nvtx_ranges.hpp"
 
 #include <cudf/column/column.hpp>
@@ -50,90 +51,12 @@ namespace spark_rapids_jni {
 
 namespace {
 
-// Per-row state — ordering MUST be NULL=0 < VALID=1 < NULL_KEY=2 so that:
-//   cub::DeviceReduce::Max(row_state) == 2  ⇒  some row would throw
-//   cub::DeviceReduce::Min(row_state) == 1  ⇒  every row valid ⇒ fast-path signal
-constexpr std::uint8_t STATE_NULL  = 0;  // outer-null OR row contains a null struct entry
-constexpr std::uint8_t STATE_VALID = 1;  // row valid; no null key OR throw policy off
-constexpr std::uint8_t STATE_NULL_KEY =
-  2;  // row valid + null key in valid struct + throw policy on
+using spark_rapids_jni::map_detail::STATE_NULL_KEY;
+using spark_rapids_jni::map_detail::STATE_VALID;
+using spark_rapids_jni::map_detail::build_gather_map_kernel;
+using spark_rapids_jni::map_detail::compute_row_state_kernel;
 
 constexpr char kNullKeyError[] = "Cannot use null as map key.";
-
-// Phase 1: one thread per row. No atomics, no shared memory, no __syncthreads.
-__global__ void compute_row_state_kernel(cudf::bitmask_type const* list_null_mask,
-                                         cudf::size_type const* offsets,
-                                         cudf::bitmask_type const* struct_null_mask,
-                                         cudf::bitmask_type const* key_null_mask,
-                                         bool throw_on_null_key,
-                                         cudf::size_type num_rows,
-                                         std::uint8_t* row_state_out,
-                                         cudf::size_type* row_size_out)
-{
-  auto const tid = static_cast<cudf::size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= num_rows) return;
-
-  auto const i = tid;
-
-  bool const outer_valid = (list_null_mask == nullptr) || cudf::bit_is_set(list_null_mask, i);
-  if (!outer_valid) {
-    row_state_out[i] = STATE_NULL;
-    row_size_out[i]  = 0;
-    return;
-  }
-
-  auto const start = offsets[i];
-  auto const end   = offsets[i + 1];
-
-  bool any_null_struct       = false;
-  bool any_null_key_in_valid = false;
-
-  for (auto j = start; j < end; ++j) {
-    bool const struct_valid =
-      (struct_null_mask == nullptr) || cudf::bit_is_set(struct_null_mask, j);
-    if (!struct_valid) {
-      any_null_struct = true;
-      break;  // STATE_NULL wins; no need to inspect remaining entries
-    }
-    if (throw_on_null_key) {
-      bool const key_valid = (key_null_mask == nullptr) || cudf::bit_is_set(key_null_mask, j);
-      if (!key_valid) any_null_key_in_valid = true;
-    }
-  }
-
-  auto const row_extent = end - start;
-  if (any_null_struct) {
-    row_state_out[i] = STATE_NULL;
-    row_size_out[i]  = 0;
-  } else if (any_null_key_in_valid) {
-    row_state_out[i] = STATE_NULL_KEY;
-    row_size_out[i]  = row_extent;
-  } else {
-    row_state_out[i] = STATE_VALID;
-    row_size_out[i]  = row_extent;
-  }
-}
-
-// Phase 2: one thread per row writes its own contiguous segment of source indices.
-__global__ void build_gather_map_kernel(std::uint8_t const* row_state,
-                                        cudf::size_type const* in_offsets,
-                                        cudf::size_type const* out_offsets,
-                                        cudf::size_type num_rows,
-                                        cudf::size_type* gather_map_out)
-{
-  auto const tid = static_cast<cudf::size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= num_rows) return;
-
-  auto const i = tid;
-  if (row_state[i] != STATE_VALID) return;
-
-  auto const src_start = in_offsets[i];
-  auto const dst_start = out_offsets[i];
-  auto const n         = in_offsets[i + 1] - src_start;
-  for (cudf::size_type k = 0; k < n; ++k) {
-    gather_map_out[dst_start + k] = src_start + k;
-  }
-}
 
 // Validate input shape — common to is_valid_map and map_from_entries.  Throws on:
 //   - non-LIST input

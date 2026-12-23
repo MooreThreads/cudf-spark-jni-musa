@@ -49,6 +49,7 @@ target/
 .vscode
 
 #Generated files
+artifacts/
 cufile.log
 rmm_log.txt
 sanitizer_for_pid_*.log

@@ -23,6 +23,9 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <thrust/transform.h>
+#ifdef __MUSA__
+#include <thrust/system/musa/execution_policy.h>
+#endif
 
 namespace spark_rapids_jni {
 namespace detail {
@@ -84,7 +87,12 @@ std::unique_ptr<cudf::column> select_first_true_index(cudf::table_view const& wh
   // select first true index
   auto const d_table_ptr = cudf::table_device_view::create(
     when_bool_columns, stream, cudf::get_current_device_resource_ref());
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+#ifdef __MUSA__
+  auto const exec_policy = thrust::musa::par_nosync.on(stream.value());
+#else
+  auto const exec_policy = rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref());
+#endif
+  thrust::transform(exec_policy,
                     thrust::make_counting_iterator<cudf::size_type>(0),
                     thrust::make_counting_iterator<cudf::size_type>(row_count),
                     ret->mutable_view().begin<cudf::size_type>(),
